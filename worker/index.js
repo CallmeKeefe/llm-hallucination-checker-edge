@@ -32,6 +32,10 @@ const OUTPUT_TOKENS_KEY = "gen_ai.usage.output_tokens";
 const PROMPT_KEY = "gen_ai.prompt";
 const COMPLETION_KEY = "gen_ai.completion";
 
+// Bound per-request CPU and memory use for the public edge endpoint.
+const MAX_REQUEST_BYTES = 1024 * 1024;
+const MAX_SPANS = 500;
+
 /** CORS headers shared by every response so the Pages widget can call us. */
 function corsHeaders() {
   return {
@@ -137,6 +141,37 @@ function extractSpans(data) {
   return [data];
 }
 
+/** Read JSON incrementally so oversized requests are rejected before full allocation. */
+async function readJsonLimited(request) {
+  const reader = request.body?.getReader();
+  if (!reader) throw new Error("INVALID_JSON");
+
+  const chunks = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_REQUEST_BYTES) {
+        await reader.cancel();
+        throw new Error("PAYLOAD_TOO_LARGE");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const bytes = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+
 export default {
   async fetch(request, env, ctx) {
     // Handle the CORS preflight triggered by a cross-origin JSON POST.
@@ -152,8 +187,15 @@ export default {
     }
 
     try {
-      const body = await request.json();
+      const contentLength = Number(request.headers.get("content-length") || 0);
+      if (contentLength > MAX_REQUEST_BYTES) {
+        return jsonResponse({ success: false, error: "Request body exceeds the 1 MiB limit." }, 413);
+      }
+      const body = await readJsonLimited(request);
       const spans = extractSpans(body);
+      if (spans.length > MAX_SPANS) {
+        return jsonResponse({ success: false, error: `Too many spans. Limit: ${MAX_SPANS}.` }, 413);
+      }
       const results = spans.map((span) => parseSpan(span));
 
       const flattenedWarnings = results.flatMap((r) => r.warnings);
@@ -171,8 +213,11 @@ export default {
         warnings: flattenedWarnings,
       });
     } catch (err) {
+      if (err?.message === "PAYLOAD_TOO_LARGE") {
+        return jsonResponse({ success: false, error: "Request body exceeds the 1 MiB limit." }, 413);
+      }
       return jsonResponse(
-        { success: false, error: err.message || "Invalid request payload." },
+        { success: false, error: "Invalid request payload." },
         400
       );
     }
