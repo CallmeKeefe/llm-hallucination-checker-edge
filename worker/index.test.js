@@ -338,3 +338,25 @@ test("example traces score exactly as documented in the README", async () => {
         assertClose(body.hallucination_risk_score, risk);
     }
 });
+
+test("oversized JSON request bodies are rejected before parsing", async () => {
+    const largeCompletion = "x".repeat(1024 * 1024 + 1);
+    const request = new Request("https://edge.test/", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ attributes: { "gen_ai.completion": largeCompletion } }),
+    });
+    const response = await worker.fetch(request, {}, {});
+    const body = await response.json();
+
+    assert.equal(response.status, 413);
+    assert.equal(body.success, false);
+});
+
+test("payloads with more than 500 spans are rejected", async () => {
+    const { response, body } = await score(Array.from({ length: 501 }, () => validSpan()));
+
+    assert.equal(response.status, 413);
+    assert.equal(body.success, false);
+    assert.match(body.error, /500/);
+});
