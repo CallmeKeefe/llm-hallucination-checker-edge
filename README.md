@@ -201,6 +201,11 @@ The worker accepts a `POST` of trace JSON (a list of spans, a `{"spans":[...]}`
 object, or a single span) and returns an aggregate `hallucination_risk_score`
 (the mean across spans, clamped to `1.0`) plus a per-span `results` breakdown.
 
+The public Worker endpoint enforces a **1 MiB request-body limit** and a **500-span
+limit**. Requests exceeding either limit receive HTTP `413`; malformed JSON receives
+HTTP `400`. These bounds protect the dependency-free edge handler from oversized
+payloads and excessive per-request work.
+
 ### Deploy the widget to Cloudflare Pages
 
 ```bash
